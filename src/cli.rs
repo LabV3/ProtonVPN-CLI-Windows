@@ -92,6 +92,15 @@ pub enum Commands {
     )]
     Disconnect,
 
+    /// Reconnect to the last connected VPN server.
+    #[command(
+        long_about = "Reconnect to the last connected VPN server.\n\nIf a connection is currently active, it disconnects and re-establishes a fresh tunnel to the same server.",
+        after_help = format!(
+            "Examples:\n  {PROGRAM_NAME} reconnect\n\nCheck connection status:\n  {PROGRAM_NAME} status"
+        )
+    )]
+    Reconnect,
+
     /// Show current VPN connection status.
     #[command(
         long_about = "Show current VPN connection status.\n\nDisplays:\n  - Connection status (Connected/Disconnected)\n  - Server name and location (if connected)\n  - Server load percentage (if connected)\n  - Connection protocol (if connected)",

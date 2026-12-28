@@ -42,7 +42,7 @@ pub enum ProtonCliError {
     #[error("Another user or administrator turned on the kill switch, and it's blocking your connection.")]
     VpnConnectionKillSwitchOwned,
 
-    #[error("Connection failed. Try connecting to a different server or check your network settings.")]
+    #[error("Connection failed: {0}\nTry connecting to a different server or check your network settings.")]
     VpnConnectionFailed(String),
 
     #[error("{message}")]

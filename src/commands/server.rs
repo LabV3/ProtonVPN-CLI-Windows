@@ -131,6 +131,48 @@ pub async fn cmd_disconnect(controller: &mut Controller) -> Result<()> {
     Ok(())
 }
 
+pub async fn cmd_reconnect(controller: &mut Controller) -> Result<()> {
+    if controller.ensure_logged_in().is_err() {
+        return Err(ProtonCliError::Usage(format!(
+            "Authentication required. Please sign in with '{PROGRAM_NAME} signin' before connecting."
+        )));
+    }
+
+    if let Some(gui) = controller.current_gui_tunnel() {
+        return Err(ProtonCliError::Usage(format!(
+            "Proton VPN desktop app is already connected via '{}' ({}). \
+             Please disconnect it in the Proton VPN GUI before reconnecting with '{PROGRAM_NAME} reconnect'.",
+            gui.adapter_name, gui.protocol
+        )));
+    }
+
+    let Some(last_server_name) = controller.last_connected_server_name() else {
+        return Err(ProtonCliError::Usage(format!(
+            "No previous connection found. Use '{PROGRAM_NAME} connect' to connect first."
+        )));
+    };
+
+    if controller.is_connection_active() {
+        println!("Disconnecting from {last_server_name}...");
+        controller.disconnect().await?;
+    }
+
+    println!("Reconnecting to {last_server_name}...");
+    cmd_connect(
+        controller,
+        ConnectArgs {
+            server_name: Some(last_server_name),
+            country: None,
+            city: None,
+            p2p: false,
+            securecore: false,
+            tor: false,
+            random: false,
+        },
+    )
+    .await
+}
+
 pub async fn cmd_status(controller: &mut Controller) -> Result<()> {
     if let Some(conn) = controller.current_connection() {
         let mut load_pct: Option<i32> = None;

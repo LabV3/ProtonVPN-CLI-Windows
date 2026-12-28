@@ -6,7 +6,7 @@ use crate::error::{ProtonCliError, Result};
 use crate::local_agent::{build_agent_features, negotiate_local_agent};
 use crate::storage::keyring::{FullSession, SessionStore};
 use crate::storage::settings::{KillSwitchState, Settings, SettingsStore};
-use crate::storage::state::{ActiveConnectionState, AppPaths};
+use crate::storage::state::{ActiveConnectionState, AppPaths, LastServerRecord};
 use crate::tunnel::killswitch::{disable_killswitch, enable_standard_killswitch};
 use crate::tunnel::wireguard_service::{
     is_tunnel_service_running, start_tunnel_service, stop_tunnel_service,
@@ -126,6 +126,13 @@ impl Controller {
         } else {
             None
         }
+    }
+
+    /// Detects an active connection established by the official Proton VPN Windows desktop GUI.
+    pub fn last_connected_server_name(&self) -> Option<String> {
+        self.current_connection()
+            .map(|c| c.server_name)
+            .or_else(|| LastServerRecord::load(&self.paths))
     }
 
     /// Detects an active connection established by the official Proton VPN Windows desktop GUI.
@@ -249,6 +256,7 @@ impl Controller {
         self.session_store.clear()?;
         self.settings_store.delete();
         ActiveConnectionState::clear(&self.paths);
+        LastServerRecord::clear(&self.paths);
         self.session = None;
         self.cached_server_list = None;
         self.cached_client_config = None;
@@ -584,6 +592,7 @@ impl Controller {
             killswitch_active,
         };
         conn_state.save(&self.paths)?;
+        LastServerRecord::save(&self.paths, &server.name);
 
         Ok(conn_state)
     }
@@ -593,6 +602,7 @@ impl Controller {
         disable_killswitch();
         let _ = fs::remove_file(self.paths.tunnel_config_file());
         ActiveConnectionState::clear(&self.paths);
+        LastServerRecord::clear(&self.paths);
         Ok(())
     }
 

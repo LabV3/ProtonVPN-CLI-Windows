@@ -55,6 +55,10 @@ impl AppPaths {
         self.cache_dir.join("connection_state.json")
     }
 
+    pub fn last_server_file(&self) -> PathBuf {
+        self.cache_dir.join("last_server.json")
+    }
+
     /// Directory for WireGuard .conf file accessible by SYSTEM service (`%ProgramData%\ProtonCLI`).
     pub fn tunnel_config_dir(&self) -> PathBuf {
         if let Ok(pd) = std::env::var("ProgramData") {
@@ -103,5 +107,32 @@ impl ActiveConnectionState {
 
     pub fn clear(paths: &AppPaths) {
         let _ = fs::remove_file(paths.connection_state_file());
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LastServerRecord {
+    pub server_name: String,
+}
+
+impl LastServerRecord {
+    pub fn load(paths: &AppPaths) -> Option<String> {
+        let content = fs::read_to_string(paths.last_server_file()).ok()?;
+        serde_json::from_str::<Self>(&content)
+            .ok()
+            .map(|r| r.server_name)
+    }
+
+    pub fn save(paths: &AppPaths, server_name: &str) {
+        let _ = paths.ensure_dirs();
+        if let Ok(json) = serde_json::to_string_pretty(&Self {
+            server_name: server_name.to_string(),
+        }) {
+            let _ = fs::write(paths.last_server_file(), json);
+        }
+    }
+
+    pub fn clear(paths: &AppPaths) {
+        let _ = fs::remove_file(paths.last_server_file());
     }
 }

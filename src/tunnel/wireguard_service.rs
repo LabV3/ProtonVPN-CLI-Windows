@@ -101,32 +101,39 @@ pub fn is_elevated() -> bool {
     false
 }
 
-/// Checks whether the Windows WireGuard service `WireGuardTunnel$ProtonCLI` is currently running.
+/// Checks whether the Windows WireGuard service `WireGuardTunnel$ProtonCLI` is currently RUNNING.
 #[cfg(windows)]
 pub fn is_tunnel_service_running() -> bool {
+    query_tunnel_service_state() == Some(windows_sys::Win32::System::Services::SERVICE_RUNNING)
+}
+
+#[cfg(windows)]
+fn query_tunnel_service_state() -> Option<u32> {
     use windows_sys::Win32::System::Services::{
         CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_MANAGER_CONNECT,
-        SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
+        SERVICE_QUERY_STATUS, SERVICE_STATUS,
     };
 
     unsafe {
         let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
         if scm.is_null() {
-            return false;
+            return None;
         }
         let svc_name = to_wide_null(OsStr::new(WIREGUARD_SERVICE_NAME));
         let svc = OpenServiceW(scm, svc_name.as_ptr(), SERVICE_QUERY_STATUS);
         if svc.is_null() {
             CloseServiceHandle(scm);
-            return false;
+            return None;
         }
         let mut status: SERVICE_STATUS = std::mem::zeroed();
         let ok = QueryServiceStatus(svc, &mut status);
         CloseServiceHandle(svc);
         CloseServiceHandle(scm);
-        ok != 0
-            && (status.dwCurrentState == SERVICE_RUNNING
-                || status.dwCurrentState == SERVICE_START_PENDING)
+        if ok != 0 {
+            Some(status.dwCurrentState)
+        } else {
+            None
+        }
     }
 }
 
@@ -228,11 +235,42 @@ pub fn stop_tunnel_service() -> Result<()> {
 
 fn wait_until_service_running(timeout: Duration) -> Result<()> {
     let start = std::time::Instant::now();
+    let mut saw_pending = false;
     while start.elapsed() < timeout {
-        if is_tunnel_service_running() {
-            return Ok(());
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Services::{
+                SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STOPPED,
+            };
+            match query_tunnel_service_state() {
+                Some(SERVICE_RUNNING) => {
+                    // Brief settle check so an immediate post-start crash is caught
+                    std::thread::sleep(Duration::from_millis(400));
+                    if query_tunnel_service_state() == Some(SERVICE_RUNNING) {
+                        return Ok(());
+                    }
+                    return Err(ProtonCliError::Tunnel(
+                        "WireGuard tunnel service exited unexpectedly after starting.".into(),
+                    ));
+                }
+                Some(SERVICE_START_PENDING) => {
+                    saw_pending = true;
+                }
+                Some(SERVICE_STOPPED) if saw_pending => {
+                    return Err(ProtonCliError::Tunnel(
+                        "WireGuard tunnel service stopped unexpectedly during startup.".into(),
+                    ));
+                }
+                _ => {}
+            }
         }
-        std::thread::sleep(Duration::from_millis(200));
+        #[cfg(not(windows))]
+        {
+            if is_tunnel_service_running() {
+                return Ok(());
+            }
+        }
+        std::thread::sleep(Duration::from_millis(150));
     }
     Err(ProtonCliError::Tunnel(
         "Timed out waiting for WireGuard tunnel service to enter RUNNING state.".into(),
@@ -362,6 +400,19 @@ pub fn run_embedded_tunnel_service(conf_path: &Path) -> Result<()> {
         let dir_wide = to_wide_null(dll_dir.as_os_str());
         unsafe {
             SetDllDirectoryW(dir_wide.as_ptr());
+        }
+        // Pre-load wireguard.dll (and wintun.dll if present) from the same directory as tunnel.dll
+        // BEFORE calling WireGuardTunnelService. WireGuard's Go driver uses
+        // LOAD_LIBRARY_SEARCH_APPLICATION_DIR, which ignores SetDllDirectoryW unless the DLL
+        // is already loaded in the process's module list.
+        for dep in ["wireguard.dll", "wintun.dll"] {
+            let dep_path = dll_dir.join(dep);
+            if dep_path.is_file() {
+                let dep_wide = to_wide_null(dep_path.as_os_str());
+                unsafe {
+                    let _ = LoadLibraryW(dep_wide.as_ptr());
+                }
+            }
         }
     }
 
