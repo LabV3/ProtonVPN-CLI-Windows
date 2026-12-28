@@ -1,0 +1,66 @@
+[package]
+name = "proton-cli"
+version = "1.2.0"
+edition = "2021"
+description = "Proton VPN command-line interface for Windows (1:1 Rust port of proton-vpn-cli)"
+license = "GPL-3.0-or-later"
+
+[[bin]]
+name = "protoncli"
+path = "src/main.rs"
+
+[dependencies]
+# CLI & terminal
+clap = { version = "4.5", features = ["derive", "wrap_help"] }
+rpassword = "7.3"
+
+# Async runtime & networking
+tokio = { version = "1.43", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip"] }
+url = "2.5"
+
+# Local Agent mTLS
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1.10"
+rustls-pemfile = "2.2"
+
+# Serialization & config
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+directories = "5.0"
+chrono = { version = "0.4", features = ["serde"] }
+iana-time-zone = "0.1"
+
+# Cryptography (SRP-6a, Ed25519/X25519, PGP modulus verification)
+base64 = "0.22"
+bcrypt = "0.17"
+sha2 = "0.10"
+num-bigint = "0.4"
+num-traits = "0.2"
+rand = "0.8"
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+
+# Windows Credential Manager & Win32 APIs
+keyring = { version = "3.6", features = ["windows-native"] }
+thiserror = "2.0"
+log = "0.4"
+env_logger = "0.11"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+] }
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
