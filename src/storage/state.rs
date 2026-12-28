@@ -113,21 +113,27 @@ impl ActiveConnectionState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LastServerRecord {
     pub server_name: String,
+    #[serde(default)]
+    pub exit_country: String,
+    #[serde(default)]
+    pub domain: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub exit_ip: Option<String>,
+    #[serde(default)]
+    pub server_ipv4: Option<String>,
 }
 
 impl LastServerRecord {
-    pub fn load(paths: &AppPaths) -> Option<String> {
+    pub fn load(paths: &AppPaths) -> Option<Self> {
         let content = fs::read_to_string(paths.last_server_file()).ok()?;
-        serde_json::from_str::<Self>(&content)
-            .ok()
-            .map(|r| r.server_name)
+        serde_json::from_str::<Self>(&content).ok()
     }
 
-    pub fn save(paths: &AppPaths, server_name: &str) {
+    pub fn save(paths: &AppPaths, record: &Self) {
         let _ = paths.ensure_dirs();
-        if let Ok(json) = serde_json::to_string_pretty(&Self {
-            server_name: server_name.to_string(),
-        }) {
+        if let Ok(json) = serde_json::to_string_pretty(record) {
             let _ = fs::write(paths.last_server_file(), json);
         }
     }

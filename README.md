@@ -69,7 +69,7 @@ protoncli disconnect
 | `protoncli info` | Display the signed-in Proton account |
 | `protoncli connect [SERVER_NAME]` | Connect to fastest server, specific server (`DE#12`), `--country`, `--city`, `--p2p`, `-sc`/`--securecore`, `--tor`, or `--random` |
 | `protoncli disconnect` | Tear down the active `protoncli` WireGuard tunnel and remove kill switch rules |
-| `protoncli reconnect` | Reconnect to the last connected VPN server |
+| `protoncli reconnect [-s\|-i]` | Reconnect in the same country (default), `-s`/`--same-server` (same server, new IP), or `-i`/`--same-ip` (exact same IP) |
 | `protoncli status` | Show live connection status (including active Proton VPN desktop GUI tunnels) |
 | `protoncli servers` | Print link to the full Proton VPN server directory |
 | `protoncli countries list` | List all countries with available Proton VPN servers |

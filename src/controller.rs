@@ -15,6 +15,13 @@ use crate::tunnel::{build_wireguard_params, render_wireguard_config, write_wireg
 use rand::seq::SliceRandom;
 use std::fs;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PhysicalSelection {
+    Random,
+    ExcludeExitIp(String),
+    ExactExitIp(String),
+}
+
 pub struct Controller {
     pub paths: AppPaths,
     pub api: ProtonApiClient,
@@ -129,10 +136,24 @@ impl Controller {
     }
 
     /// Detects an active connection established by the official Proton VPN Windows desktop GUI.
-    pub fn last_connected_server_name(&self) -> Option<String> {
-        self.current_connection()
-            .map(|c| c.server_name)
-            .or_else(|| LastServerRecord::load(&self.paths))
+    pub fn last_connected_record(&self) -> Option<LastServerRecord> {
+        let saved = LastServerRecord::load(&self.paths);
+        if let Some(active) = self.current_connection() {
+            let exit_country = saved
+                .as_ref()
+                .filter(|r| r.server_name.eq_ignore_ascii_case(&active.server_name))
+                .map(|r| r.exit_country.clone())
+                .unwrap_or_default();
+            return Some(LastServerRecord {
+                server_name: active.server_name,
+                exit_country,
+                domain: active.domain,
+                label: active.label,
+                exit_ip: Some(active.exit_ip),
+                server_ipv4: active.server_ipv4,
+            });
+        }
+        saved
     }
 
     /// Detects an active connection established by the official Proton VPN Windows desktop GUI.
@@ -448,9 +469,124 @@ impl Controller {
         }
     }
 
+    /// Finds the fastest available server in `country_code`, preferring a different physical
+    /// server (`domain`) than `exclude_domain` so reconnect yields a fresh server & IP subnet.
+    pub async fn find_fastest_in_country_preferring_other(
+        &mut self,
+        country_code: &str,
+        exclude_server_name: &str,
+        exclude_domain: &str,
+    ) -> Result<Option<LogicalServer>> {
+        self.ensure_logged_in()?;
+        let user_tier = self.user_tier();
+        let server_list = self.get_updated_server_list().await?;
+
+        let exclude_features = FEATURE_SECURE_CORE | FEATURE_TOR;
+        let mut candidates: Vec<&LogicalServer> = server_list
+            .logicals
+            .iter()
+            .filter(|s| {
+                s.exit_country.eq_ignore_ascii_case(country_code)
+                    && (s.features & exclude_features) == 0
+                    && s.is_enabled()
+                    && s.tier <= user_tier
+            })
+            .collect();
+
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+
+        candidates.sort_by(|a, b| {
+            a.score
+                .partial_cmp(&b.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        // 1st preference: different physical server (different domain)
+        let diff_domain = if !exclude_domain.is_empty() {
+            candidates
+                .iter()
+                .find(|s| {
+                    !s.name.eq_ignore_ascii_case(exclude_server_name)
+                        && s.servers
+                            .iter()
+                            .any(|p| p.is_enabled() && !p.domain.eq_ignore_ascii_case(exclude_domain))
+                })
+                .copied()
+        } else {
+            None
+        };
+
+        // 2nd preference: different logical server name
+        let preferred = diff_domain
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .find(|s| !s.name.eq_ignore_ascii_case(exclude_server_name))
+                    .copied()
+            })
+            .or_else(|| candidates.first().copied());
+
+        Ok(preferred.cloned())
+    }
+
+    /// Finds a logical server on the SAME physical server (`domain`) with a DIFFERENT `label`
+    /// (which maps to a different exit IP on the same physical machine).
+    pub async fn find_same_physical_server_different_ip(
+        &mut self,
+        last_server_name: &str,
+        domain: &str,
+        exclude_label: &str,
+    ) -> Result<Option<LogicalServer>> {
+        self.ensure_logged_in()?;
+        let user_tier = self.user_tier();
+        let server_list = self.get_updated_server_list().await?;
+
+        if domain.is_empty() {
+            return Ok(None);
+        }
+
+        let mut siblings: Vec<&LogicalServer> = server_list
+            .logicals
+            .iter()
+            .filter(|s| {
+                s.is_enabled()
+                    && s.tier <= user_tier
+                    && !s.name.eq_ignore_ascii_case(last_server_name)
+                    && s.servers.iter().any(|p| {
+                        p.is_enabled()
+                            && p.domain.eq_ignore_ascii_case(domain)
+                            && p.label != exclude_label
+                    })
+            })
+            .collect();
+
+        if siblings.is_empty() {
+            return Ok(None);
+        }
+
+        siblings.sort_by(|a, b| {
+            a.score
+                .partial_cmp(&b.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        Ok(siblings.first().map(|s| (*s).clone()))
+    }
+
     // --- Connection Management ---
 
     pub async fn connect(&mut self, server: &LogicalServer) -> Result<ActiveConnectionState> {
+        self.connect_with_selection(server, PhysicalSelection::Random)
+            .await
+    }
+
+    pub async fn connect_with_selection(
+        &mut self,
+        server: &LogicalServer,
+        selection: PhysicalSelection,
+    ) -> Result<ActiveConnectionState> {
         self.ensure_logged_in()?;
 
         let settings = self.load_settings()?;
@@ -487,7 +623,29 @@ impl Controller {
             .copied()
             .unwrap_or(51820);
 
-        let physical = server.random_enabled_physical()?;
+        let physical = match &selection {
+            PhysicalSelection::Random => server.random_enabled_physical()?,
+            PhysicalSelection::ExcludeExitIp(prev_ip) => {
+                let (phys, changed) = server.physical_excluding_exit_ip(prev_ip)?;
+                if !changed {
+                    println!(
+                        "Note: {} currently has only one active exit IP ({}); reconnecting to it.",
+                        server.name, phys.exit_ip
+                    );
+                }
+                phys
+            }
+            PhysicalSelection::ExactExitIp(target_ip) => {
+                if let Some(phys) = server.physical_by_exit_ip(target_ip) {
+                    phys
+                } else {
+                    return Err(ProtonCliError::ServerNotFound(format!(
+                        "Previous exit IP '{target_ip}' is no longer available on {}.",
+                        server.name
+                    )));
+                }
+            }
+        };
         let peer_pubkey = physical.x25519_public_key.as_deref().ok_or_else(|| {
             ProtonCliError::VpnConnectionFailed(format!(
                 "Server {} has no WireGuard X25519 public key",
@@ -592,7 +750,17 @@ impl Controller {
             killswitch_active,
         };
         conn_state.save(&self.paths)?;
-        LastServerRecord::save(&self.paths, &server.name);
+        LastServerRecord::save(
+            &self.paths,
+            &LastServerRecord {
+                server_name: server.name.clone(),
+                exit_country: server.exit_country.clone(),
+                domain: physical.domain.clone(),
+                label: physical.label.clone(),
+                exit_ip: Some(physical.exit_ip.clone()),
+                server_ipv4: conn_state.server_ipv4.clone(),
+            },
+        );
 
         Ok(conn_state)
     }

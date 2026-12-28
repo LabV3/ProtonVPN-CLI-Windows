@@ -339,6 +339,36 @@ impl LogicalServer {
         let idx = rand::thread_rng().gen_range(0..enabled.len());
         Ok(enabled[idx])
     }
+
+    /// Selects an enabled physical server excluding `excluded_exit_ip` if another node exists.
+    /// Returns `(physical, used_different_ip)`.
+    pub fn physical_excluding_exit_ip(&self, excluded_exit_ip: &str) -> Result<(&PhysicalServer, bool)> {
+        let enabled: Vec<&PhysicalServer> = self.servers.iter().filter(|s| s.is_enabled()).collect();
+        if enabled.is_empty() {
+            return Err(ProtonCliError::ServerNotFound(
+                "No physical servers could be found".into(),
+            ));
+        }
+        let different: Vec<&PhysicalServer> = enabled
+            .iter()
+            .copied()
+            .filter(|s| s.exit_ip != excluded_exit_ip)
+            .collect();
+        if !different.is_empty() {
+            let idx = rand::thread_rng().gen_range(0..different.len());
+            Ok((different[idx], true))
+        } else {
+            let idx = rand::thread_rng().gen_range(0..enabled.len());
+            Ok((enabled[idx], false))
+        }
+    }
+
+    /// Selects the enabled physical server matching `target_exit_ip` exactly.
+    pub fn physical_by_exit_ip(&self, target_exit_ip: &str) -> Option<&PhysicalServer> {
+        self.servers
+            .iter()
+            .find(|s| s.is_enabled() && s.exit_ip == target_exit_ip)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -179,17 +179,43 @@ pub async fn negotiate_local_agent(
         .map_err(|e| ProtonCliError::LocalAgent(format!("TLS handshake failed: {e}")))?;
 
     // Send features-set (paid) or status-get (free/query)
+    let expected_bouncing = features_to_apply.as_ref().and_then(|f| f.bouncing.clone());
     let request = match features_to_apply {
         Some(feats) => Request::new_features_set(feats),
         None => Request::new_status_get(),
     };
     send_frame(&mut tls_stream, &request).await?;
 
-    // Read responses until we receive a StatusMessage
+    // Read responses until we receive a StatusMessage whose bouncing label matches
+    // what we requested (Local Agent often sends an initial pre-apply status frame first,
+    // followed by a second status frame after applying features-set / bouncing).
     let read_timeout = Duration::from_secs(timeout_secs);
     let status = tokio::time::timeout(read_timeout, async {
+        let mut last_status: Option<StatusMessage> = None;
         loop {
-            let resp = recv_frame(&mut tls_stream).await?;
+            let next_timeout = if last_status.is_some() {
+                Duration::from_secs(3)
+            } else {
+                read_timeout
+            };
+            let resp = match tokio::time::timeout(next_timeout, recv_frame(&mut tls_stream)).await {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => {
+                    if let Some(st) = last_status {
+                        return Ok(st);
+                    }
+                    return Err(e);
+                }
+                Err(_) => {
+                    if let Some(st) = last_status {
+                        return Ok(st);
+                    }
+                    return Err(ProtonCliError::LocalAgent(
+                        "Timed out waiting for Local Agent status".into(),
+                    ));
+                }
+            };
+
             if let Some(err) = resp.error {
                 log::warn!("Local Agent error {}: {}", err.code, err.description);
                 return Err(ProtonCliError::LocalAgent(format!(
@@ -198,7 +224,27 @@ pub async fn negotiate_local_agent(
                 )));
             }
             if let Some(st) = resp.status {
-                return Ok(st);
+                if st.state == AgentState::HardJailed {
+                    return Ok(st);
+                }
+                let bouncing_matches = match &expected_bouncing {
+                    Some(exp) => st
+                        .features
+                        .as_ref()
+                        .and_then(|f| f.bouncing.as_deref())
+                        .map(|actual| actual == exp.as_str())
+                        .unwrap_or(false),
+                    None => true,
+                };
+                if bouncing_matches {
+                    return Ok(st);
+                }
+                log::info!(
+                    "Received initial Local Agent status (bouncing={:?}), waiting for {:?}",
+                    st.features.as_ref().and_then(|f| f.bouncing.as_deref()),
+                    expected_bouncing
+                );
+                last_status = Some(st);
             }
         }
     })

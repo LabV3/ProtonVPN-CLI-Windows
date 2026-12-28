@@ -92,14 +92,15 @@ pub enum Commands {
     )]
     Disconnect,
 
-    /// Reconnect to the last connected VPN server.
+    /// Reconnect to the same country, same server (new IP), or exact same IP.
     #[command(
-        long_about = "Reconnect to the last connected VPN server.\n\nIf a connection is currently active, it disconnects and re-establishes a fresh tunnel to the same server.",
+        long_about = "Reconnect to Proton VPN based on your last connection.\n\nBy default, reconnects to the fastest available server in the same country.\nUse -s/--same-server to stay on the same server with a different IP, or -i/--same-ip to reconnect to the exact same IP.",
         after_help = format!(
-            "Examples:\n  {PROGRAM_NAME} reconnect\n\nCheck connection status:\n  {PROGRAM_NAME} status"
+            "Examples:\n  {p} reconnect               # Reconnect in the same country\n  {p} reconnect --same-server # Same server, different IP (-s)\n  {p} reconnect --same-ip     # Exact same server & IP (-i)",
+            p = PROGRAM_NAME
         )
     )]
-    Reconnect,
+    Reconnect(ReconnectArgs),
 
     /// Show current VPN connection status.
     #[command(
@@ -201,6 +202,17 @@ pub struct ConnectArgs {
     /// Connect to random available server
     #[arg(long = "random")]
     pub random: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct ReconnectArgs {
+    /// Reconnect to the same server with a different IP
+    #[arg(short = 's', long = "same-server", conflicts_with = "same_ip")]
+    pub same_server: bool,
+
+    /// Reconnect to the exact same server and IP
+    #[arg(short = 'i', long = "same-ip", conflicts_with = "same_server")]
+    pub same_ip: bool,
 }
 
 #[derive(Args, Debug)]

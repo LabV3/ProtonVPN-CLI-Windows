@@ -1,7 +1,8 @@
 use crate::api::models::{FEATURE_P2P, FEATURE_SECURE_CORE, FEATURE_TOR};
-use crate::cli::ConnectArgs;
+use crate::cli::{ConnectArgs, ReconnectArgs};
 use crate::constants::PROGRAM_NAME;
-use crate::controller::Controller;
+use crate::controller::{Controller, PhysicalSelection};
+use crate::country_codes::get_country_name_by_code;
 use crate::error::{ProtonCliError, Result};
 
 pub async fn cmd_connect(controller: &mut Controller, args: ConnectArgs) -> Result<()> {
@@ -131,7 +132,7 @@ pub async fn cmd_disconnect(controller: &mut Controller) -> Result<()> {
     Ok(())
 }
 
-pub async fn cmd_reconnect(controller: &mut Controller) -> Result<()> {
+pub async fn cmd_reconnect(controller: &mut Controller, args: ReconnectArgs) -> Result<()> {
     if controller.ensure_logged_in().is_err() {
         return Err(ProtonCliError::Usage(format!(
             "Authentication required. Please sign in with '{PROGRAM_NAME} signin' before connecting."
@@ -146,31 +147,149 @@ pub async fn cmd_reconnect(controller: &mut Controller) -> Result<()> {
         )));
     }
 
-    let Some(last_server_name) = controller.last_connected_server_name() else {
+    let Some(mut last) = controller.last_connected_record() else {
         return Err(ProtonCliError::Usage(format!(
             "No previous connection found. Use '{PROGRAM_NAME} connect' to connect first."
         )));
     };
 
+    if controller.is_serverlist_expired() {
+        println!("Server list is outdated, updating... This may take a moment.");
+    }
+    let server_list = controller.get_updated_server_list().await?;
+
+    // Backfill exit_country / domain if an older last_server.json didn't store them
+    if last.exit_country.is_empty() || last.domain.is_empty() {
+        if let Ok(srv) = server_list.get_by_name(&last.server_name) {
+            if last.exit_country.is_empty() {
+                last.exit_country = srv.exit_country.clone();
+            }
+            if last.domain.is_empty() {
+                if let Some(p) = srv.servers.iter().find(|p| p.is_enabled()) {
+                    last.domain = p.domain.clone();
+                    if last.label.is_empty() {
+                        last.label = p.label.clone();
+                    }
+                }
+            }
+        }
+    }
+
     if controller.is_connection_active() {
-        println!("Disconnecting from {last_server_name}...");
+        println!("Disconnecting from {}...", last.server_name);
         controller.disconnect().await?;
     }
 
-    println!("Reconnecting to {last_server_name}...");
-    cmd_connect(
-        controller,
-        ConnectArgs {
-            server_name: Some(last_server_name),
-            country: None,
-            city: None,
-            p2p: false,
-            securecore: false,
-            tor: false,
-            random: false,
-        },
-    )
-    .await
+    let (target_server, selection) = if args.same_ip {
+        let server = server_list.get_by_name(&last.server_name)?.clone();
+        let display_ip = last
+            .server_ipv4
+            .as_deref()
+            .or(last.exit_ip.as_deref())
+            .unwrap_or("previous IP");
+        let sel = match last.exit_ip.clone() {
+            Some(ip) => PhysicalSelection::ExactExitIp(ip),
+            None => PhysicalSelection::Random,
+        };
+        println!("Reconnecting to {} (same IP: {display_ip})...", server.name);
+        (server, sel)
+    } else if args.same_server {
+        // Stay on the same physical server (same domain), switching to a different label/exit IP
+        let current_srv = server_list.get_by_name(&last.server_name)?.clone();
+        let has_multiple_physicals = current_srv
+            .servers
+            .iter()
+            .filter(|p| p.is_enabled())
+            .count()
+            > 1;
+
+        if has_multiple_physicals {
+            let sel = match last.exit_ip.clone() {
+                Some(ip) => PhysicalSelection::ExcludeExitIp(ip),
+                None => PhysicalSelection::Random,
+            };
+            println!("Reconnecting to {} (different IP)...", current_srv.name);
+            (current_srv, sel)
+        } else if let Some(sibling) = controller
+            .find_same_physical_server_different_ip(&last.server_name, &last.domain, &last.label)
+            .await?
+        {
+            println!(
+                "Reconnecting on same host ({}) -> {} (different IP)...",
+                last.domain, sibling.name
+            );
+            (sibling, PhysicalSelection::Random)
+        } else {
+            println!(
+                "Note: {} has no alternate IP available on {}; reconnecting to it.",
+                current_srv.name, last.domain
+            );
+            (current_srv, PhysicalSelection::Random)
+        }
+    } else {
+        // Default: reconnect in the same country (preferring a different physical server & subnet)
+        if last.exit_country.is_empty() {
+            return Err(ProtonCliError::Usage(format!(
+                "Could not determine previous country. Run '{PROGRAM_NAME} connect' first."
+            )));
+        }
+        let country_name = get_country_name_by_code(&last.exit_country);
+        println!("Reconnecting in {country_name} ({})...", last.exit_country);
+
+        let server = controller
+            .find_fastest_in_country_preferring_other(
+                &last.exit_country,
+                &last.server_name,
+                &last.domain,
+            )
+            .await?
+            .ok_or_else(|| {
+                ProtonCliError::Usage(format!(
+                    "No available servers found in {country_name} ({}).",
+                    last.exit_country
+                ))
+            })?;
+
+        let sel = if server.name.eq_ignore_ascii_case(&last.server_name) {
+            match last.exit_ip.clone() {
+                Some(ip) => PhysicalSelection::ExcludeExitIp(ip),
+                None => PhysicalSelection::Random,
+            }
+        } else {
+            PhysicalSelection::Random
+        };
+        (server, sel)
+    };
+
+    let conn = controller
+        .connect_with_selection(&target_server, selection)
+        .await?;
+
+    println!(
+        "Connected to {} in {}. ",
+        conn.server_name, conn.location_display
+    );
+    if let Some(ip) = &conn.server_ipv4 {
+        println!("Your new IP address is {ip}.");
+    }
+
+    let settings = controller.load_settings()?;
+    if settings.port_forwarding {
+        if target_server.has_feature(FEATURE_P2P) {
+            println!(
+                "\nPort forwarding is active on this server.\n\
+                 To get your forwarded port, run a NAT-PMP client (e.g. natpmpc) against 10.2.0.1.\n\
+                 Guide: https://protonvpn.com/support/port-forwarding-manual-setup"
+            );
+        } else {
+            println!(
+                "\nNote: Port forwarding is enabled but this server does not support it.\n\
+                 Connect to a P2P server to use port forwarding: {PROGRAM_NAME} connect --p2p"
+            );
+        }
+    }
+
+    Ok(())
 }
 
 pub async fn cmd_status(controller: &mut Controller) -> Result<()> {

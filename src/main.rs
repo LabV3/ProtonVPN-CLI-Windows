@@ -87,7 +87,7 @@ async fn run(command: Commands) -> error::Result<()> {
         Commands::Info => commands::account::cmd_info(&controller),
         Commands::Connect(args) => commands::server::cmd_connect(&mut controller, args).await,
         Commands::Disconnect => commands::server::cmd_disconnect(&mut controller).await,
-        Commands::Reconnect => commands::server::cmd_reconnect(&mut controller).await,
+        Commands::Reconnect(args) => commands::server::cmd_reconnect(&mut controller, args).await,
         Commands::Status => commands::server::cmd_status(&mut controller).await,
         Commands::Servers => {
             commands::server::cmd_servers();
